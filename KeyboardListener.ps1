@@ -1,15 +1,52 @@
 ﻿# Standalone Windows PowerShell 5.1 script. No companion scripts are required.
-# Run: powershell -NoProfile -STA -ExecutionPolicy Bypass -File .\calendar-listener.ps1
+# Visible search: .\KeyboardListener.ps1 -Window
 # Search: Ctrl+Alt+minus; type answer: Ctrl+key; stop: Ctrl+Alt+F12.
 # Calendar data stays in memory. Ctrl+Alt+F12 deletes this script and its active session file.
 param(
     [switch]$Worker, [switch]$Check, [switch]$SelfTest, [switch]$Login,
     [string]$Ip,
     [ValidateSet('http', 'https')][string]$Protocol = 'https',
-    [ValidateRange(1, 65535)][int]$Port
+    [ValidateRange(1, 65535)][int]$Port,
+    [switch]$Window,
+    [string]$WindowLogin = '',
+    [SecureString]$WindowPassword = $null
 )
+
+$PlatLogin = ''
+$PlatPassword = ''
+
 $ErrorActionPreference = 'Stop'
-if ($PSVersionTable.PSEdition -eq 'Core') { throw 'Use Windows PowerShell: powershell.exe -File .\calendar-listener.ps1' }
+if ($PSVersionTable.PSEdition -eq 'Core') { throw 'Use Windows PowerShell 5.1.' }
+if ($Window -and ($Worker -or $Login -or $Check -or $SelfTest)) { throw 'Use -Window separately.' }
+if (($WindowLogin -or $WindowPassword) -and -not $Window) { throw 'Window credentials require -Window.' }
+if ($Window -and $Protocol -ne 'https') { throw 'Window search requires HTTPS.' }
+
+function Test-CalendarAvailability([uri]$Address) {
+    # Probe without credentials. Never follow redirects or disable TLS validation.
+    $request = [Net.HttpWebRequest]::CreateHttp($Address)
+    $request.Method = 'HEAD'
+    $request.AllowAutoRedirect = $false
+    $response = $null
+    try {
+        $pending = $request.BeginGetResponse($null, $null)
+        if (-not $pending.AsyncWaitHandle.WaitOne(10000)) {
+            $request.Abort()
+            return $false
+        }
+        $response = $request.EndGetResponse($pending)
+        return $true
+    } catch [Net.WebException] {
+        $response = $_.Exception.Response
+        if ($response) { return ([int]$response.StatusCode -lt 500) }
+        if ($_.Exception.Status -in @('TrustFailure','SecureChannelFailure')) {
+            throw 'HTTPS certificate or TLS handshake failed. Check the server certificate.'
+        }
+        return $false
+    } finally {
+        if ($response) { $response.Close() }
+        if ($pending) { $pending.AsyncWaitHandle.Close() }
+    }
+}
 # Default website; use -Ip with optional -Protocol and -Port for a local server.
 $CalendarBaseUrl = 'https://platonus.tau-edu.kz'
 if ($PSBoundParameters.ContainsKey('Ip')) {
@@ -26,6 +63,25 @@ if ($PSBoundParameters.ContainsKey('Ip')) {
 }
 $CalendarEndpoint = '/rest/welcome/calendarEvents/ru'
 $CalendarNotePrefixes = @('QA_NET')
+if ($Window) {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    if (-not $Ip -and -not (Test-CalendarAvailability ([uri]::new([uri]$CalendarBaseUrl, $CalendarEndpoint)))) {
+        $Ip = '192.168.114.117'
+        $Protocol = 'http'
+        $CalendarBaseUrl = "http://$Ip"
+        $WindowLogin = ''
+        $WindowPassword = $null
+        Write-Warning "Primary server unavailable. Checking $CalendarBaseUrl."
+    }
+    if ($Ip -and -not (Test-CalendarAvailability ([uri]::new([uri]$CalendarBaseUrl, $CalendarEndpoint)))) {
+        throw "Calendar server unavailable at $CalendarBaseUrl."
+    }
+    if ($Protocol -eq 'http') {
+        Write-Warning "HTTP does not encrypt your local login, password or session. Server: $CalendarBaseUrl"
+        if ((Read-Host 'Type HTTP to continue or press Enter to cancel') -cne 'HTTP') { return }
+    }
+    Write-Host "Calendar: $CalendarBaseUrl"
+}
 
 
 
@@ -127,7 +183,7 @@ function Update-CalendarDatabase {
                 # Only one retry; rejected credentials or permissions must not cause a loop.
                 return Update-CalendarDatabase -InMemory:$InMemory
             }
-            throw "Calendar request failed (HTTP $status). Run calendar-listener.ps1 again to check authorization, or calendar-listener.ps1 -Login to sign in."
+            throw "Calendar request failed (HTTP $status). Check server availability and account permissions."
         }
         $content = Get-CalendarResponseText $response
         if (-not $content.TrimStart().StartsWith('[')) { throw 'Expected a JSON array of calendar events. Existing database was kept.' }
@@ -204,9 +260,19 @@ function Read-CalendarSession {
 
 function Connect-Calendar {
     $origin = Get-CalendarOrigin
-    $login = Read-Host 'Login'
+    $hasScriptCreds = -not [string]::IsNullOrWhiteSpace($PlatLogin) -and -not [string]::IsNullOrEmpty($PlatPassword)
+    $preset = $Window -and -not [string]::IsNullOrWhiteSpace($WindowLogin) -and $WindowPassword.Length -gt 0
+    if ($hasScriptCreds) {
+        $login = $PlatLogin
+        $password = $PlatPassword
+    } elseif ($preset) {
+        $login = $WindowLogin
+        $password = [PSCredential]::new($login, $WindowPassword).GetNetworkCredential().Password
+    } else {
+        $login = Read-Host 'Login'
+        $password = Read-CalendarSecret 'password'
+    }
     if (-not $login) { throw 'Login must not be empty.' }
-    $password = Read-CalendarSecret 'password'
     if (-not $password) { throw 'Password must not be empty.' }
     $session = New-Object Microsoft.PowerShell.Commands.WebRequestSession
     $body = @{ authForDeductedStudentsAndGraduates = 'false'; icNumber = $null; iin = $null; login = $login; password = $password } | ConvertTo-Json -Compress
@@ -242,6 +308,12 @@ function Connect-Calendar {
 }
 
 function Get-CalendarAuthentication {
+    if (-not [string]::IsNullOrWhiteSpace($PlatLogin) -and -not [string]::IsNullOrEmpty($PlatPassword)) {
+        return Connect-Calendar
+    }
+    if ($Window -and -not [string]::IsNullOrWhiteSpace($WindowLogin) -and $WindowPassword.Length -gt 0) {
+        return Connect-Calendar
+    }
     $auth = Read-CalendarSession
     if ($null -eq $auth) { $auth = Connect-Calendar }
     return $auth
@@ -439,6 +511,68 @@ function Remove-CalendarRunFiles {
             Write-Warning ("Could not delete {0}: {1}" -f $file, $_.Exception.Message)
         }
     }
+}
+
+function Show-CalendarSearch([object[]]$Pairs, [string]$Address) {
+    Add-Type -AssemblyName System.Windows.Forms
+    $form = New-Object Windows.Forms.Form
+    try {
+        $form.Text = "Поиск по календарю — $Address"
+        $form.Width = 740
+        $form.Height = 480
+        $form.StartPosition = 'CenterScreen'
+        $query = New-Object Windows.Forms.TextBox
+        $query.Dock = 'Top'
+        $button = New-Object Windows.Forms.Button
+        $button.Dock = 'Top'
+        $button.Height = 36
+        $button.Text = 'Найти  (Enter, F3, Shift + F2 или Ctrl + Alt + минус)'
+        $output = New-Object Windows.Forms.TextBox
+        $output.Multiline = $true
+        $output.ReadOnly = $true
+        $output.ScrollBars = 'Vertical'
+        $output.Dock = 'Fill'
+        $output.Text = 'Введите часть вопроса в верхнее поле.'
+        $form.Controls.AddRange(@($output, $button, $query))
+        $form.AcceptButton = $button
+        $form.KeyPreview = $true
+        $button.Add_Click({
+            $term = ($query.Text -replace '\s+', ' ').Trim()
+            $output.Text = 'Введите часть вопроса.'
+            if ($term) {
+                $output.Text = 'Совпадений нет.'
+                foreach ($pair in $Pairs) {
+                    $question = [string]$pair.question -replace '\s+', ' '
+                    if ($question.IndexOf($term, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                        $output.Text = $question + [Environment]::NewLine + [Environment]::NewLine + $pair.answer
+                        break
+                    }
+                }
+            }
+            $query.SelectAll()
+            $null = $query.Focus()
+        })
+        $form.Add_KeyDown({
+            param($sender, $key)
+            if ($key.KeyCode -in @([Windows.Forms.Keys]::F3, [Windows.Forms.Keys]::Enter) -or
+                ($key.Shift -and -not $key.Control -and -not $key.Alt -and $key.KeyCode -eq [Windows.Forms.Keys]::F2) -or
+                ($key.Control -and $key.Alt -and $key.KeyCode -in @([Windows.Forms.Keys]::OemMinus, [Windows.Forms.Keys]::Subtract))) {
+                $key.SuppressKeyPress = $true
+                $button.PerformClick()
+            }
+        })
+        $form.ActiveControl = $query
+        $null = $form.ShowDialog()
+    } finally { $form.Dispose() }
+}
+
+if ($Window) {
+    try {
+        $pairs = @(Update-CalendarDatabase -InMemory -Reauthenticate)
+        $WindowPassword = $null
+        Show-CalendarSearch -Pairs $pairs -Address $CalendarBaseUrl
+    } finally { $pairs = $null; $WindowPassword = $null }
+    return
 }
 
 if ($SelfTest) {
