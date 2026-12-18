@@ -1,6 +1,6 @@
 ﻿# Standalone Windows PowerShell 5.1 script. No companion scripts are required.
 # Visible search: .\KeyboardListener.ps1 -Window
-# Search: Ctrl+Alt+minus; type answer: Ctrl+key; stop: Ctrl+Alt+F12.
+# Search: Ctrl+Alt+minus or Shift+minus; type answer: Ctrl+key; stop: Ctrl+Alt+F12.
 # Calendar data stays in memory. Ctrl+Alt+F12 deletes this script and its active session file.
 param(
     [switch]$Worker, [switch]$Check, [switch]$SelfTest, [switch]$Login,
@@ -344,7 +344,7 @@ public static class RussianWordListener
     private static Dictionary<string, string> answers;
     private static string answer = "";
     private static int position;
-    private static bool ctrlLeft, ctrlRight, altLeft, altRight;
+    private static bool ctrlLeft, ctrlRight, altLeft, altRight, shiftLeft, shiftRight;
     private static Timer timer;
 
     public static string NormalizeQuery(string text) {
@@ -424,6 +424,8 @@ public static class RussianWordListener
         if (vk == 163) ctrlRight = down;
         if (vk == 164 || vk == 18) altLeft = down;
         if (vk == 165) altRight = down;
+        if (vk == 160 || vk == 16) shiftLeft = down;
+        if (vk == 161) shiftRight = down;
         if (up) {
             pressed.Remove(vk);
             if (swallowed.Remove(vk)) return new IntPtr(1);
@@ -436,7 +438,7 @@ public static class RussianWordListener
         if (ctrl && alt && vk == 123) {
             StoppedByHotkey = true; swallowed.Add(vk); Application.ExitThread(); return new IntPtr(1);
         }
-        if (ctrl && alt && (vk == 189 || vk == 109)) {
+        if ((ctrl && alt && (vk == 189 || vk == 109)) || (!ctrl && !alt && (shiftLeft || shiftRight) && vk == 189)) {
             if (first) {
                 answer = FindAnswer(answers, buffer.ToString());
                 position = 0; buffer.Clear(); pending.Clear();
@@ -470,7 +472,7 @@ public static class RussianWordListener
     public static void Run(Dictionary<string, string> dictionary) {
         StoppedByHotkey = false;
         answers = dictionary;
-        ctrlLeft = Down(162); ctrlRight = Down(163); altLeft = Down(164); altRight = Down(165);
+        ctrlLeft = Down(162); ctrlRight = Down(163); altLeft = Down(164); altRight = Down(165); shiftLeft = Down(160); shiftRight = Down(161);
         hook = SetWindowsHookEx(13, Callback, GetModuleHandle(null), 0);
         if (hook == IntPtr.Zero) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
         timer = new Timer(); timer.Interval = 15;
@@ -555,7 +557,7 @@ function Show-CalendarSearch([object[]]$Pairs, [string]$Address) {
         $form.Add_KeyDown({
             param($sender, $key)
             if ($key.KeyCode -in @([Windows.Forms.Keys]::F3, [Windows.Forms.Keys]::Enter) -or
-                ($key.Shift -and -not $key.Control -and -not $key.Alt -and $key.KeyCode -eq [Windows.Forms.Keys]::F2) -or
+                ($key.Shift -and -not $key.Control -and -not $key.Alt -and $key.KeyCode -in @([Windows.Forms.Keys]::F2, [Windows.Forms.Keys]::OemMinus)) -or
                 ($key.Control -and $key.Alt -and $key.KeyCode -in @([Windows.Forms.Keys]::OemMinus, [Windows.Forms.Keys]::Subtract))) {
                 $key.SuppressKeyPress = $true
                 $button.PerformClick()
