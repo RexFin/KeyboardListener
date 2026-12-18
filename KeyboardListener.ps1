@@ -48,7 +48,7 @@ function Test-CalendarAvailability([uri]$Address) {
     }
 }
 # Default website; use -Ip with optional -Protocol and -Port for a local server.
-$CalendarBaseUrl = 'https://platonus.tau-edu.kz'
+$CalendarBaseUrl = 'https://tau.c-platonus.kz'
 if ($PSBoundParameters.ContainsKey('Ip')) {
     $parsedIp = $null
     if (-not [Net.IPAddress]::TryParse($Ip, [ref]$parsedIp)) {
